@@ -147,7 +147,7 @@ very slow steady push-in from close-up to extreme close-up | white infinity stud
 [look anchor] | single continuous shot, no cuts, no text, no logo, natural hands and face, no extra people
 ```
 
-> 如果最终要投到玄上画布 / Seedance 节点：素材引用按画布规则写半角 `(图片N)`；建节点时要明确传 16:9（画布插件默认 21:9）。用户要求按 Seedance 规范精修时，可以建议交给 `shanggu-film-pipeline-fqllg:horizontal-cinematic-prompt-agent-v2`，交接时注明"这是 MV、16:9"（那个 skill 默认按剧情片写）；用户没要求就不转交。
+> 如果最终要投到画布 / Seedance 节点：素材引用按画布规则写半角 `(图片N)`；建节点时要明确传 16:9，别用画布的默认画幅。用户要求按 Seedance 规范精修时，可以建议交给 `shanggu-film-pipeline-fqllg:horizontal-cinematic-prompt-agent-v2`，交接时注明"这是 MV、16:9"（那个 skill 默认按剧情片写）；用户没要求就不转交。
 
 ---
 
