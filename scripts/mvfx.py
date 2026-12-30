@@ -1,11 +1,16 @@
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["numpy", "opencv-python", "Pillow"]
+# ///
 """mvfx —— MV 剪辑效果工具箱：不用 AI 视频，用代码做闪切、交替、频闪、白闪、慢推、字卡、按镜头表剪辑等。
 
-依赖：Python 3.9+、numpy、opencv-python、Pillow；ffmpeg 要能在命令行直接运行。
+依赖：Python 3.9+、numpy、opencv-python、Pillow；ffmpeg 要能在命令行直接运行。装了 uv 的话，uv run mvfx.py 会自动备好依赖。
 查看全部子命令：python mvfx.py -h        查看某个子命令：python mvfx.py montage -h
 
 通用参数：
   --size 1280x720   输出画面大小（处理单个视频的命令，不填就沿用原视频大小）
   --fps             输出帧率（处理单个视频的命令默认跟原视频一样，其余默认 24）
+  --crf             画质档位，数字越小画质越好、文件越大（默认 14）
   --bpm             每分钟多少拍（时间写成 4b、@2.1 时需要）
   时间写法（所有时间参数都认）：
     1.5    = 第 1.5 秒
@@ -14,7 +19,7 @@
     6f     = 第 6 帧
   数值是负数时用等号写，比如 --pan-from=-0.05,0
 """
-import argparse, csv, glob, json, math, os, re, subprocess, sys
+import argparse, csv, glob, json, math, os, re, subprocess, sys, tempfile
 
 import cv2
 import numpy as np
@@ -29,11 +34,14 @@ COLORS = {  # BGR
 }
 FONT_CANDIDATES = [
     'C:/Windows/Fonts/msyhbd.ttc', 'C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/arialbd.ttf',
-    '/System/Library/Fonts/PingFang.ttc', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/System/Library/Fonts/PingFang.ttc', '/System/Library/Fonts/STHeiti Medium.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', '/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
 ]
 HANGUL_FONTS = [  # 微软雅黑没有韩文字，有韩文时换这些
     'C:/Windows/Fonts/malgunbd.ttf', 'C:/Windows/Fonts/malgun.ttf',
     '/System/Library/Fonts/AppleSDGothicNeo.ttc', '/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', '/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc',
 ]
 
 
@@ -150,6 +158,54 @@ def zoom(frame, z, cx=0.5, cy=0.5):
     return cv2.warpAffine(frame, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 
+# ---------------------------------------------------------------- 颜色
+# 视频存的不是红绿蓝，要按一套换算标准转（高清是 BT.709，标清是 BT.601）。读和写用的标准不一致，颜色就会偏。
+# 做法：读的时候按播放器会用的那套换算，写的时候统一按 709 写并打上标签。
+def ycc_to_bgr(kr, kb):
+    """(Y, Cb, Cr) → (B, G, R) 的换算矩阵。"""
+    kg = 1 - kr - kb
+    return np.array([[1, 2 * (1 - kb), 0],
+                     [1, -2 * kb * (1 - kb) / kg, -2 * kr * (1 - kr) / kg],
+                     [1, 0, 2 * (1 - kr)]], np.float64)
+
+
+BT601, BT709 = ycc_to_bgr(0.299, 0.114), ycc_to_bgr(0.2126, 0.0722)
+OUT_COLOR = ['-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-colorspace', 'bt709',
+             '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv']
+
+
+def cv2_reads_tag(cache={}):
+    """OpenCV 读视频时认不认文件里的颜色标签（各版本不一样）：做一小段带 709 标签的绿色视频，读回来看。"""
+    if 'v' not in cache:
+        cache['v'] = True
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) if sys.version_info >= (3, 10) \
+                else tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 't.mp4')
+            px = np.full((64, 64, 3), (60, 200, 20), np.uint8).tobytes()
+            try:
+                subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '64x64',
+                                '-r', '24', '-i', '-'] + OUT_COLOR + ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', p],
+                               input=px, capture_output=True, timeout=60)
+                cap = cv2.VideoCapture(p)
+                ok, f = cap.read()
+                cap.release()
+                if ok:   # 认标签：绿色读回来约 200；不认：约 226
+                    cache['v'] = abs(float(f[32, 32, 1]) - 200) < 12
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return cache['v']
+
+
+def color_fix(tag, w, h):
+    """返回读这个视频要补的 3×3 颜色校正（不用补就是 None）。没有标签的按播放器的惯例猜：高清算 709。"""
+    tagged = tag in ('bt709', 'smpte170m', 'bt470bg', 'fcc')
+    true709 = tag == 'bt709' if tagged else (w >= 1280 or h > 576)
+    read709 = tag == 'bt709' and cv2_reads_tag()
+    if true709 == read709:
+        return None
+    return (BT709 @ np.linalg.inv(BT601) if true709 else BT601 @ np.linalg.inv(BT709)).astype(np.float32)
+
+
 class Clip:
     """视频或图片素材。frame(t) 取第 t 秒的画面；图片永远返回同一张。"""
 
@@ -174,7 +230,7 @@ class Clip:
             self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 24.0
             self.n = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
             self.claimed, self.incomplete, self.badread = self.n, False, 0
-            written, real = probe_frames(path)  # 文件里写的帧数不一定都读得出来（没下载完 / 没拷完）
+            written, real, tag = probe_frames(path)  # 文件里写的帧数不一定都读得出来（没下载完 / 没拷完）
             if real:
                 self.n = min(self.n, real) if self.n > 0 else real
                 # 只有文件里明确写了帧数（mp4 / mov）且比实际多，才算不完整；mkv / webm 没写帧数，不误报
@@ -185,6 +241,7 @@ class Clip:
             self.dur = self.n / self.fps
             self.size = (int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) // 2 * 2,
                          int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) // 2 * 2)
+            self.fix = color_fix(tag, *self.size)
             self.pos, self.last, self.overrun = -1, None, 0
 
     def frame(self, t):
@@ -210,23 +267,28 @@ class Clip:
             f = self.last
             self.pos, self.last = -10, f  # 下一帧重新定位，不接着顺序读，避免后面整体错一帧
             return f
+        if self.fix is not None:
+            f = cv2.transform(f, self.fix)   # 结果自动四舍五入并限制在 0~255
         self.pos, self.last = i, f
         return f
 
 
 def probe_frames(path):
-    """用 ffprobe 查：文件里写着几帧（mkv / webm 没有这个值），实际有几帧（只数数据包，不解码，很快）。"""
+    """用 ffprobe 查：文件里写着几帧（mkv / webm 没有这个值），实际有几帧（只数数据包，不解码，很快），颜色标签是什么。"""
     try:
         r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets',
-                            '-show_entries', 'stream=nb_frames,nb_read_packets', '-of', 'json', path],
+                            '-show_entries', 'stream=nb_frames,nb_read_packets,color_space', '-of', 'json', path],
                            capture_output=True, text=True, timeout=60)
         s = json.loads(r.stdout)['streams'][0]
 
         def num(v):
             return int(v) if str(v).isdigit() else None
-        return num(s.get('nb_frames')), num(s.get('nb_read_packets'))
+        return num(s.get('nb_frames')), num(s.get('nb_read_packets')), s.get('color_space')
     except Exception:
-        return None, None
+        return None, None, None
+
+
+CRF = 14   # 画质档位，main() 里按 --crf 改
 
 
 class Writer:
@@ -244,8 +306,8 @@ class Writer:
                '-s', f'{W}x{H}', '-r', str(fps), '-i', '-']
         if audio:
             cmd += ['-ss', str(audio_start), '-i', audio, '-map', '0:v', '-map', '1:a?',
-                    '-af', 'apad', '-c:a', 'aac', '-shortest']   # 音乐不够长就补静音，画面不会被截短
-        cmd += ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', '-preset', 'medium',
+                    '-af', 'apad', '-c:a', 'aac', '-b:a', '320k', '-shortest']   # 音乐不够长就补静音，画面不会被截短
+        cmd += OUT_COLOR + ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', f'{CRF:g}', '-preset', 'medium',
                 '-movflags', '+faststart', path]
         try:
             self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -932,7 +994,7 @@ def parse_len(s, bpm, fps):
 
 FX_ZH = (('白闪', 'white'), ('黑闪', 'black'), ('黑场', 'black'), ('负片', 'invert'),
          ('故障', 'glitch'), ('冲推', 'punch'), ('推近', 'push'), ('慢推', 'push'))
-FX_OK = ('white', 'black', 'invert', 'glitch', 'punch', 'push')
+FX_RE = re.compile(r'^(white|black|invert|glitch|punch|push)(\d+(?:\.\d+)?)?(?:%|帧|f)?$')
 
 
 def half(s):
@@ -983,12 +1045,13 @@ def col(r, *names):
 def table_len(r, line, name, a):
     """镜头表里一行的"长度"换算成秒。"""
     ln = col(r, '长度', 'len').split('/')[0].replace('半拍', '0.5拍').replace(' ', '').lower()
-    if (ln.endswith('拍') or ln.endswith('b')) and not a.bpm:
+    parts = ln.split('+')   # 可以相加：0.21秒+4拍
+    if any(x.endswith(('拍', 'b')) for x in parts) and not a.bpm:
         die(f'镜头表第 {line} 行（{name}）的长度按拍写，需要同时给 --bpm')
     try:
-        length = parse_len(ln, a.bpm, a.fps)
+        length = sum(parse_len(x, a.bpm, a.fps) for x in parts)
     except ValueError:
-        die(f'镜头表第 {line} 行（{name}）的"长度"写成了"{col(r, "长度", "len")}"，要写成 4拍 / 0.5拍 / 6帧 / 0.93秒 这样')
+        die(f'镜头表第 {line} 行（{name}）的"长度"写成了"{col(r, "长度", "len")}"，要写成 4拍 / 0.5拍 / 6帧 / 0.93秒 / 0.21秒+4拍 这样')
     if not math.isfinite(length) or length <= 0 or length > 600:
         die(f'镜头表第 {line} 行（{name}）的"长度"要大于 0、不超过 600 秒（现在是"{col(r, "长度", "len")}"）')
     return length
@@ -1023,6 +1086,62 @@ def card(W, H, lines_big, lines_small, color=(60, 60, 60), font=None):
     return f
 
 
+def pick_size(cuts, clips):
+    """没写 --size 时：用占时间最多的那种视频尺寸；没有视频就 1280x720。"""
+    tally = {}
+    for c in cuts:
+        clip = clips.get(c['src'])
+        if clip is not None and not clip.still and c['nf'] > 0:
+            tally[clip.size] = tally.get(clip.size, 0) + c['nf']
+    if not tally:
+        return 1280, 720
+    return max(tally, key=lambda s: (tally[s], s[0] * s[1]))
+
+
+def warn_size(cuts, clips, W, H):
+    """素材和成片大小差得多时说一声：缩小会丢细节，放大会发虚。"""
+    big, small = [], []
+    for c in cuts:
+        clip = clips.get(c['src'])
+        if clip is None or c['nf'] <= 0:
+            continue
+        s = max(W / clip.size[0], H / clip.size[1])   # 铺满画面要放大几倍
+        if s < 0.95 and not clip.still:
+            big.append(c['name'])
+        elif s > 1.05:
+            small.append(c['name'])
+    if big:
+        print(f'注意：{len(big)} 刀的视频比成片大，会被缩小、丢细节：{"、".join(big[:8])}（想保住就用 --size 写大一点）')
+    if small:
+        print(f'注意：{len(small)} 刀的素材比成片小，会被放大、可能发虚：{"、".join(small[:8])}')
+
+
+def check_beats(cuts, a):
+    """查切点在不在拍上（按半拍算，差 1 帧以内不算）。有弱起的歌最容易整片偏掉。"""
+    if not a.bpm:
+        return
+    spb = 60.0 / a.bpm
+    if a.beat0 is None:
+        if a.audio and a.audio_start == 0:
+            print('提示：从歌的开头剪、又没写 --beat0（第一个重拍在歌里第几秒）。歌有弱起的话切点会整片偏，写上才能帮你查')
+        return
+    t, off = a.audio_start, []
+    for prev, c in zip(cuts, cuts[1:]):
+        t += prev['length']
+        d = (t - a.beat0) / (spb / 2)
+        d = (d - round(d)) * spb / 2
+        if abs(d) > 1.0 / a.fps and c['nf'] > 0:
+            off.append((c['name'], d))
+    if not off:
+        print('切点检查：都在拍上（按半拍算）')
+        return
+    print(f'注意：{len(off)} 个切点不在拍上：' + '、'.join(f'{n} {"晚" if d > 0 else "早"} {abs(d):.2f} 秒' for n, d in off[:6])
+          + (' ……' if len(off) > 6 else ''))
+    lead = (a.beat0 - a.audio_start) % spb
+    if len(off) > len(cuts) // 2 and 1.0 / a.fps < lead < spb - 1.0 / a.fps:
+        print(f'  多半是弱起没算进去：把第一刀的长度前面加上 {lead:.3f}秒，比如 {lead:.3f}秒+4拍')
+
+
 def cmd_assemble(a):
     rows = read_table(a.list)
     base = os.path.dirname(os.path.abspath(a.list))
@@ -1054,10 +1173,14 @@ def cmd_assemble(a):
         for zh, en in FX_ZH:
             fxs = fxs.replace(zh, en)  # 效果也可以写中文
         fx = [x for x in fxs.replace('，', '+').replace(',', '+').replace(' ', '').split('+') if x]
-        bad = [e for e in fx if not e.startswith(FX_OK)]
+        bad = [e for e in fx if not FX_RE.match(e)]
         if bad:
-            die(f'镜头表第 {i + 1} 行（{name}）的效果 "{"+".join(bad)}" 不认识。镜头表里只能写：白闪2 / 黑闪2 / 负片 / 故障 / 冲推 / 推近'
-                '（数字是帧数）；别的效果先单独做成小视频再放进来')
+            die(f'镜头表第 {i + 1} 行（{name}）的效果"{fx_raw}"里有不认识的写法。镜头表里只能写：白闪2 / 黑闪2 / 负片2 / 故障3（数字是帧数）'
+                '、冲推15 / 推近6（数字是推近百分之几）；别的效果先单独做成小视频再放进来')
+        fx = [(m.group(1), float(m.group(2)) if m.group(2) else None) for m in map(FX_RE.match, fx)]
+        for e, n in fx:
+            if e in ('punch', 'push') and n is not None and not 0 < n <= 100:
+                die(f'镜头表第 {i + 1} 行（{name}）的冲推 / 推近后面是百分之几，要在 1~100 之间（现在是 {n:g}）')
         cuts.append(dict(src=src, missing=missing, desc=col(raw, '画面', '说明', '备注'),
                          inp=parse_time(inp_s, a.bpm, a.fps),
                          length=length, fx=fx, fx_raw=fx_raw, name=name, line=i + 1))
@@ -1083,7 +1206,10 @@ def cmd_assemble(a):
             if last > clip.n - 1:
                 die(f'镜头表第 {c["line"]} 行（{c["name"]}）的素材 {fn} 不完整：写着 {clip.claimed} 帧，'
                     f'只有前 {clip.n / clip.fps:.2f} 秒读得出来，可能没下载完或没拷完')
-    W, H = parse_size(a.size)
+    W, H = parse_size(a.size) if a.size else pick_size(cuts, clips)
+    print(f'画面大小：{W}x{H}' + ('' if a.size else '（没写 --size，按占时间最多的视频素材定；没有视频素材就用 1280x720）'))
+    warn_size(cuts, clips, W, H)
+    check_beats(cuts, a)
     w = Writer(a.out, W, H, a.fps, a.audio, a.audio_start)
     label0 = a.audio_start if a.label_start is None else a.label_start
     report, k0 = [], 0
@@ -1101,22 +1227,21 @@ def cmd_assemble(a):
         fx = c['fx']
         for j in range(nf):
             f = cover(clip.frame(c['inp'] + j / a.fps), W, H) if clip else ph.copy()
-            for e in fx:
-                digits = ''.join(ch for ch in e if ch.isdigit())
-                n = int(digits or 2)
-                head = (not digits) or j < n  # 负片 / 故障：不写数字是整刀，写数字只做开头几帧
-                if e.startswith('white') and j < n:
+            for e, num in fx:
+                n = 2 if num is None else num
+                head = num is None or j < n  # 负片 / 故障：不写数字是整刀，写数字只做开头几帧
+                if e == 'white' and j < n:
                     f = np.full_like(f, 255)
-                elif e.startswith('black') and j < n:
+                elif e == 'black' and j < n:
                     f = np.zeros_like(f)
-                elif e.startswith('invert') and head:
+                elif e == 'invert' and head:
                     f = 255 - f
-                elif e.startswith('glitch') and head:
+                elif e == 'glitch' and head:
                     f = glitch_frame(f, j)
-                elif e.startswith('punch'):
-                    f = zoom(f, 1 + 0.15 * ease(min(j / 3, 1), 'out'))
-                elif e.startswith('push'):
-                    f = zoom(f, 1 + 0.06 * j / max(nf - 1, 1))
+                elif e == 'punch':   # 数字 = 推近百分之几，不写是 15
+                    f = zoom(f, 1 + (0.15 if num is None else num / 100) * ease(min(j / 3, 1), 'out'))
+                elif e == 'push':    # 数字 = 整刀推近百分之几，不写是 6
+                    f = zoom(f, 1 + (0.06 if num is None else num / 100) * j / max(nf - 1, 1))
             if lab is not None:
                 f = paste(np.ascontiguousarray(f), lab, int(W * 0.015), H - lab.shape[0] - int(H * 0.02))
             w.write(f)
@@ -1200,6 +1325,7 @@ def cmd_animatic(a):
         k0 += max(nf, 0)
     w.close()
     print(f'{len(cuts)} 刀，共 {k0 / a.fps:.2f} 秒')
+    check_beats([dict(c, nf=1) for c in cuts], a)
 
 
 def cmd_retime(a):
@@ -1325,6 +1451,8 @@ def main():
         p.add_argument('--fps', type=float, default=None if single else 24,
                        help='输出帧率（处理单个视频时默认跟原视频一样，其余默认 24）')
         p.add_argument('--size', help='输出大小，如 1280x720')
+        if name not in ('beats', 'cutaudio', 'sheet'):
+            p.add_argument('--crf', type=float, default=14, help='画质档位 0~51：越小画质越好、文件越大（默认 14）')
         if name != 'beats':
             p.add_argument('--bpm', type=float, help='每分钟多少拍（时间写成 4b、@2.1 时需要）')
         return p
@@ -1460,7 +1588,7 @@ def main():
     p.add_argument('--label-start', type=tval, help='镜头号里的秒数从几开始算（默认等于 --audio-start）')
     p.add_argument('--placeholder', action='store_true', help='素材还没有的刀放占位卡（镜头号 + "画面"列 + 缺哪个文件），不报错')
     p.add_argument('--font', help='字体文件（默认微软雅黑；有韩文时自动换成带韩文的字体）')
-    p.set_defaults(size='1280x720')
+    p.add_argument('--beat0', type=tval, help='歌里任意一个整拍的秒数（比如第 1 小节第 1 拍）；写了就检查每个切点在不在拍上，有弱起的歌一定要写')
 
     p = add('animatic', cmd_animatic, '节奏预览片：镜头表每刀一张示意卡（镜头号、画面、歌词、世界配色），跟着原曲卡拍放')
     p.add_argument('list', help='镜头表 CSV：必须有 镜头,长度；可选 画面,歌词,颜色,世界,制作')
@@ -1495,10 +1623,15 @@ def main():
     p.add_argument('--end', type=tval, help='逐帧模式到第几秒')
 
     a = P.parse_args()
+    if getattr(a, 'crf', None) is not None:
+        if not 0 <= a.crf <= 51:
+            P.error('--crf 要在 0~51 之间')
+        global CRF
+        CRF = a.crf
     if a.cmd == 'sheet':  # 6f 这类写法按视频自己的帧率换算
         a._clip = Clip(a.input)
         a.fps = a._clip.fps
-    if a.cmd in ('assemble', 'animatic') and not a.size:
+    if a.cmd == 'animatic' and not a.size:
         a.size = '1280x720'
     if a.cmd == 'retime' and not a.bpm:
         P.error('retime 要用 --bpm 写目标速度（歌的 BPM），--src-bpm 写原片的 BPM')
